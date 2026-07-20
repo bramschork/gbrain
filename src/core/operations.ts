@@ -26,6 +26,7 @@ import { isSearchMode } from './search/mode.ts';
 import { stampEvidence } from './search/evidence.ts';
 import type { SearchResult } from './types.ts';
 import { CJK_SLUG_CHARS } from './cjk.ts';
+import type { SourceTier } from './source-resolver.ts';
 import * as db from './db.ts';
 import { VERSION } from '../version.ts';
 import {
@@ -424,6 +425,26 @@ export interface OperationContext {
    * satisfied even on single-source brains.
    */
   sourceId: string;
+  /**
+   * Which resolver tier produced `sourceId` (see `resolveSourceWithTier`).
+   * Populated by trusted-local context builders (src/cli.ts makeContext,
+   * `gbrain call`); undefined on transports that pin the source directly
+   * (stdio/HTTP MCP) and on legacy callers. Read scopes federate ONLY when
+   * this is 'seed_default' — i.e. the source was nobody's choice, just the
+   * tier-6 fallback. An explicitly requested 'default' (flag/env/dotfile/
+   * sources.default) stays scalar.
+   */
+  sourceTier?: SourceTier;
+  /**
+   * Federated read expansion for the bare tier-6 fallback (see
+   * `resolveFederatedReadScope`). Set by trusted-local context builders
+   * ONLY when `sourceTier === 'seed_default'` and the brain has at least
+   * one non-default federated source. Consumed by `sourceScopeOpts`, which
+   * additionally gates on `ctx.remote === false` (fail-closed: a remote
+   * transport accidentally populating this field must not widen a grant).
+   * Write paths never read it — writes stay single-source.
+   */
+  federatedReadSourceIds?: string[];
 }
 
 /**
@@ -454,6 +475,27 @@ export function sourceScopeOpts(ctx: OperationContext): { sourceId?: string; sou
   // value of `[]` MUST NOT widen scope to "all sources" by being interpreted
   // as "no filter."
   if (allowed && allowed.length > 0) return { sourceIds: allowed };
+  // Federated default search: when the scalar source is the tier-6 fallback
+  // (nothing explicit anywhere — see OperationContext.sourceTier), trusted-
+  // local reads expand to the brain's federated source set instead of
+  // pinning to the usually-empty seeded 'default' source. This implements
+  // the `federated` flag's documented contract ("participates in
+  // cross-source default search"). Triple-gated, fail-closed:
+  //   - ctx.remote === false: remote callers keep their grant/scalar scope
+  //     unchanged (a transport bug populating the field must not widen it);
+  //   - sourceTier === 'seed_default': an explicitly requested 'default'
+  //     (flag/env/dotfile/sources.default) stays scalar;
+  //   - non-empty set: context builders only populate it when a non-default
+  //     federated source exists.
+  // Writes are unaffected — this helper only ever feeds read-side ops.
+  if (
+    ctx.remote === false &&
+    ctx.sourceTier === 'seed_default' &&
+    ctx.federatedReadSourceIds &&
+    ctx.federatedReadSourceIds.length > 0
+  ) {
+    return { sourceIds: [...ctx.federatedReadSourceIds] };
+  }
   if (ctx.sourceId) return { sourceId: ctx.sourceId };
   return {};
 }
@@ -563,6 +605,17 @@ export function resolveCodeIntelScope(
     return { allSources: false, sourceId: scope.sourceIds[0] };
   }
   if (scope.sourceIds && scope.sourceIds.length > 1) {
+    // A TRUSTED-LOCAL multi-set can only be the bare-scope federated
+    // fallback (auth grants imply remote; the empty-grant case is guarded
+    // above in sourceScopeOpts). Code traversal takes ONE source or
+    // allSources — collapse the local fallback to allSources, which is
+    // exactly what this function already grants trusted-local callers with
+    // an empty scope (and what an explicit local `__all__` yields). The
+    // rejection below is for remote federated grants, which must never be
+    // silently widened.
+    if (ctx.remote === false && !(ctx.auth?.allowedSources && ctx.auth.allowedSources.length > 0)) {
+      return { allSources: true, sourceId: undefined };
+    }
     throw new OperationError(
       'invalid_params',
       'Code traversal runs against a single source. Specify source_id (one of your granted sources).',
@@ -1553,7 +1606,12 @@ const query: Operation = {
     source_id: {
       type: 'string',
       description:
-        "v0.34: scope search to a single source. Defaults to OperationContext.sourceId (set from CLI --source / GBRAIN_SOURCE / .gbrain-source dotfile). Pass '__all__' to span every source for trusted local callers; for remote callers '__all__' spans only your granted sources.",
+        "v0.34: scope search to a single source. Defaults to OperationContext.sourceId (set from CLI --source / GBRAIN_SOURCE / .gbrain-source dotfile). Pass '__all__' to span every source for trusted local callers (CLI / `gbrain call`); for remote callers '__all__' resolves to your grant — for a grantless remote caller (e.g. stdio MCP, which dispatches remote) that is the server's configured source scope, NOT the whole brain.",
+    },
+    use_cache: {
+      type: 'boolean',
+      description:
+        'Set false to bypass the semantic query cache for this call (fresh retrieval; the result is also not written back). Default: cache enabled per search-mode config. The handler always honored this; declaring it makes --no-use-cache work from the CLI (an undeclared flag fell into the generic parser and silently swallowed the next argv token).',
     },
     cross_modal: {
       type: 'string',

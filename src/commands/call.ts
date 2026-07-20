@@ -1,6 +1,6 @@
 import type { BrainEngine } from '../core/engine.ts';
 import { handleToolCall } from '../mcp/server.ts';
-import { resolveSourceId } from '../core/source-resolver.ts';
+import { resolveSourceWithTier, resolveFederatedReadScope } from '../core/source-resolver.ts';
 import { bigintToStringReplacer } from '../cli.ts';
 
 /**
@@ -46,10 +46,21 @@ export async function runCall(engine: BrainEngine, args: string[]) {
   }
 
   const params = jsonStr ? JSON.parse(jsonStr) : {};
-  // Resolve through the canonical 6-tier chain. resolveSourceId() throws if
-  // an explicit/env/dotfile id refers to a non-registered source.
-  const sourceId = await resolveSourceId(engine, explicitSource);
-  const result = await handleToolCall(engine, tool, params, { sourceId });
+  // Resolve through the canonical 6-tier chain (throws if an explicit/env/
+  // dotfile id refers to a non-registered source), keeping the winning tier:
+  // like the generic CLI dispatch, trusted-local bare reads federate on the
+  // tier-6 'seed_default' fallback (see OperationContext.federatedReadSourceIds)
+  // so `gbrain call query '{}'` and `gbrain query` see the same scope.
+  const resolved = await resolveSourceWithTier(engine, explicitSource);
+  const federatedReadSourceIds =
+    resolved.tier === 'seed_default'
+      ? ((await resolveFederatedReadScope(engine)) ?? undefined)
+      : undefined;
+  const result = await handleToolCall(engine, tool, params, {
+    sourceId: resolved.source_id,
+    sourceTier: resolved.tier,
+    ...(federatedReadSourceIds ? { federatedReadSourceIds } : {}),
+  });
   // `gbrain call` bypasses cli.ts's op-output normalizer entirely, so this
   // exit needs its own bigint-safe replacer — any op returning an int8 column
   // (BIGSERIAL id) would otherwise crash plain JSON.stringify (#2450).

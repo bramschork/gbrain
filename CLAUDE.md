@@ -57,8 +57,11 @@ Per-file detail is in `docs/architecture/KEY_FILES.md`.
   strictly `false` is treated as remote/untrusted (`ctx.remote === false` for trusted-only
   sites; `ctx.remote !== false` for untrust-unless-explicit-false). Don't default it falsy.
 - **Source isolation.** Every read-side op routes through `sourceScopeOpts(ctx)`; precedence
-  is federated array (`ctx.auth.allowedSources`) > scalar (`ctx.sourceId`) > nothing. Don't
-  hand-roll source filtering — a missed thread is a cross-source data leak.
+  is federated array (`ctx.auth.allowedSources`) > trusted-local bare-fallback federation
+  (`ctx.federatedReadSourceIds`, only when `ctx.remote === false` AND
+  `ctx.sourceTier === 'seed_default'`) > scalar (`ctx.sourceId`) > nothing. Don't
+  hand-roll source filtering — a missed thread is a cross-source data leak. Writes never
+  federate: `resolveSourceId` stays single-source.
 - **JSONB: never `JSON.stringify` into a `::jsonb` cast.** postgres.js double-encodes it (a jsonb
   string scalar); PGLite hides the bug. This bites BOTH spellings — the template form
   (`${JSON.stringify(x)}::jsonb`) AND the positional form (`executeRaw(\`…$N::jsonb\`, [JSON.stringify(x)])`,

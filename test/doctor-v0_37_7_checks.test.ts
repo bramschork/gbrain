@@ -52,8 +52,13 @@ describe('checkSourceRoutingHealth (#1167)', () => {
     expect(r.message).toMatch(/single-source/i);
   });
 
-  test('multi-source brain, all populated → ok', async () => {
-    await engine.executeRaw(`INSERT INTO sources (id, name) VALUES ('a', 'a'), ('b', 'b')`);
+  test('multi-source brain, all populated + federated → ok, reports federated bare scope', async () => {
+    // Federated sources so the bare-scope probe sees them (the pre-fix
+    // version of this test left both isolated, which is the stranding
+    // config the check now warns about — covered below).
+    await engine.executeRaw(
+      `INSERT INTO sources (id, name, config) VALUES ('a', 'a', '{"federated": true}'), ('b', 'b', '{"federated": true}')`,
+    );
     await engine.executeRaw(
       `INSERT INTO pages (slug, source_id, type, title, compiled_truth, timeline)
        VALUES ('p1', 'a', 'note', 'p1', '', ''), ('p2', 'b', 'note', 'p2', '', '')`,
@@ -61,6 +66,40 @@ describe('checkSourceRoutingHealth (#1167)', () => {
     const r = await checkSourceRoutingHealth(engine);
     expect(r.status).toBe('ok');
     expect(r.message).toMatch(/all populated/i);
+    expect(r.message).toMatch(/Bare reads federate across/);
+    expect(r.message).toMatch(/\ba\b/);
+    expect(r.message).toMatch(/\bb\b/);
+  });
+
+  test('populated but ALL-isolated sources, no sources.default → warn (bare reads stranded)', async () => {
+    // The pre-fix blind spot: this exact config reported "ok — all
+    // populated" while every bare search returned nothing (bare scope
+    // resolves to the empty 'default' source; no source is federated).
+    await engine.executeRaw(`INSERT INTO sources (id, name) VALUES ('a', 'a'), ('b', 'b')`);
+    await engine.executeRaw(
+      `INSERT INTO pages (slug, source_id, type, title, compiled_truth, timeline)
+       VALUES ('p1', 'a', 'note', 'p1', '', ''), ('p2', 'b', 'note', 'p2', '', '')`,
+    );
+    const r = await checkSourceRoutingHealth(engine);
+    expect(r.status).toBe('warn');
+    expect(r.message).toMatch(/STRANDED/);
+    expect(r.message).toMatch(/sources federate/);
+    expect(r.message).toMatch(/sources default/);
+  });
+
+  test('all-isolated sources but sources.default set → ok (bare reads route there)', async () => {
+    await engine.executeRaw(`INSERT INTO sources (id, name) VALUES ('a', 'a')`);
+    await engine.executeRaw(
+      `INSERT INTO pages (slug, source_id, type, title, compiled_truth, timeline)
+       VALUES ('p1', 'a', 'note', 'p1', '', '')`,
+    );
+    await engine.setConfig('sources.default', 'a');
+    try {
+      const r = await checkSourceRoutingHealth(engine);
+      expect(r.status).toBe('ok');
+    } finally {
+      await engine.executeRaw(`DELETE FROM config WHERE key = 'sources.default'`);
+    }
   });
 
   test('non-default source with zero pages → warn (the #1167 fingerprint)', async () => {

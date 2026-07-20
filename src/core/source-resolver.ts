@@ -18,6 +18,7 @@ import { join, dirname, resolve } from 'path';
 import type { BrainEngine } from './engine.ts';
 import { SOURCE_ID_RE, isValidSourceId } from './source-id.ts';
 import { isTrustedDotfile, realpathOrResolve } from './path-confine.ts';
+import { loadAllSources } from './sources-load.ts';
 
 const DOTFILE = '.gbrain-source';
 // Canonical SOURCE_ID_RE imported from `source-id.ts` (single source of truth).
@@ -201,6 +202,79 @@ async function pickSoleNonDefaultSource(engine: BrainEngine): Promise<string | n
 export function formatSoleNonDefaultNudge(sourceId: string): string | null {
   if (process.env.GBRAIN_NO_SOLE_NON_DEFAULT_NUDGE === '1') return null;
   return `[gbrain] routing to source '${sourceId}' (sole non-default source registered; pass --source to override).`;
+}
+
+/**
+ * Federated read expansion for the bare tier-6 (`seed_default`) fallback.
+ *
+ * When source resolution fell all the way through to the literal 'default'
+ * (no --source / env / dotfile / path-match / sources.default, and 2+
+ * non-default sources so tier 5.5 declined), trusted-local READS expand to
+ * the brain's federated source set instead of pinning to the usually-empty
+ * 'default' source. This is the behavior the `federated` flag has always
+ * documented ("participates in cross-source default search" — schema.sql,
+ * `sources federate`, docs/architecture/brains-and-sources.md) but no search
+ * path implemented.
+ *
+ * Semantics come from the single authority `loadAllSources(federatedOnly)` /
+ * `isSourceFederated`: `config.federated === true` only — a MISSING flag
+ * means isolated (do NOT COALESCE-default it to federated), archived sources
+ * are excluded, and 'default' itself is included only when its OWN flag is
+ * true (it is user-togglable via `gbrain sources isolate default`).
+ *
+ * Returns null (no expansion — callers keep the scalar 'default' scope) when
+ * no NON-default federated source exists: expanding to `['default']` alone
+ * would change engine call shape (scalar → array) on single-source brains
+ * for zero behavioral gain. Also returns null on any DB error (e.g. a
+ * pre-init brain without a sources table) — fail closed to the scalar scope.
+ *
+ * WRITES are untouched by design: this helper is consumed only where read
+ * scopes are built (`sourceScopeOpts`), never by `resolveSourceId`, so
+ * `sync` / `import` / `put` still land in exactly one source.
+ */
+export async function resolveFederatedReadScope(engine: BrainEngine): Promise<string[] | null> {
+  try {
+    const federated = await loadAllSources(engine, { federatedOnly: true });
+    const ids = federated.map((r) => r.id);
+    if (!ids.some((id) => id !== 'default')) return null;
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One-line stderr nudge for the residual stranding configuration: a bare
+ * read on a multi-source brain whose non-default sources are ALL isolated
+ * (federated=false) and which has no `sources.default` — the scope resolves
+ * to the (usually empty) 'default' source and the user gets an unexplained
+ * empty result. Returns null when suppressed via GBRAIN_NO_BARE_SCOPE_NUDGE=1.
+ */
+export function formatBareScopeStrandNudge(): string | null {
+  if (process.env.GBRAIN_NO_BARE_SCOPE_NUDGE === '1') return null;
+  return (
+    `[gbrain] bare scope on a multi-source brain only searched source 'default' ` +
+    `(no federated sources, no sources.default). Pass --source <id>, ` +
+    `\`gbrain sources federate <id>\`, \`gbrain sources default <id>\`, ` +
+    `or span everything with \`gbrain query "<q>" --source_id __all__\`.`
+  );
+}
+
+/**
+ * One-line stderr nudge for the write-side twin of the same cliff (#1434
+ * class, N>1): a bare WRITE on a multi-source brain lands in 'default',
+ * which is almost never what the user meant — and once junk pages land
+ * there, bare reads return confidently-wrong results instead of an obvious
+ * empty. Warn, don't block: 'default' may be intended on some brains.
+ * Suppressed via GBRAIN_NO_BARE_SCOPE_NUDGE=1.
+ */
+export function formatBareWriteDefaultNudge(opName: string): string | null {
+  if (process.env.GBRAIN_NO_BARE_SCOPE_NUDGE === '1') return null;
+  return (
+    `[gbrain] ${opName}: writing to source 'default' on a multi-source brain ` +
+    `(no --source / GBRAIN_SOURCE / .gbrain-source / sources.default). ` +
+    `Pass --source <id> if you meant a repo source.`
+  );
 }
 
 async function assertSourceExists(engine: BrainEngine, id: string): Promise<void> {

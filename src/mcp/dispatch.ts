@@ -49,6 +49,21 @@ export interface DispatchOpts {
    */
   sourceId?: string;
   /**
+   * Which resolver tier produced `sourceId` (trusted-local callers only —
+   * `gbrain call` threads it from resolveSourceWithTier). Read scopes
+   * federate only on the 'seed_default' fallback tier; see
+   * OperationContext.sourceTier. stdio/HTTP MCP transports leave this unset
+   * (they pin the source directly), so remote scope resolution is unchanged.
+   */
+  sourceTier?: OperationContext['sourceTier'];
+  /**
+   * Federated read expansion for the bare fallback tier (trusted-local
+   * callers only; see OperationContext.federatedReadSourceIds).
+   * sourceScopeOpts additionally gates on ctx.remote === false, so a remote
+   * transport setting this by mistake cannot widen a grant.
+   */
+  federatedReadSourceIds?: string[];
+  /**
    * v0.31 (eD3): hook called by the dispatcher AFTER op.handler succeeds
    * to compute `_meta.brain_hot_memory` for the response. Wrapped in its
    * own try/catch (eE4) so a DB blip in the helper degrades to no _meta
@@ -209,6 +224,8 @@ export function buildOperationContext(
     // CLI / HTTP / stdio transports SHOULD pass an explicit sourceId via opts;
     // this fallback covers code paths that historically passed undefined.
     sourceId: opts.sourceId ?? 'default',
+    ...(opts.sourceTier ? { sourceTier: opts.sourceTier } : {}),
+    ...(opts.federatedReadSourceIds ? { federatedReadSourceIds: opts.federatedReadSourceIds } : {}),
     auth: opts.auth,
   };
 }

@@ -2318,6 +2318,71 @@ export async function checkSourceRoutingHealth(engine: BrainEngine): Promise<Che
           `\`gbrain sources current --json\`.`,
       };
     }
+
+    // Exercise the BARE read scope (the exact scope the ops layer builds for
+    // a `gbrain search` with no --source anywhere). Derived from DB state
+    // only so the check is deterministic: --source / GBRAIN_SOURCE /
+    // .gbrain-source / CWD path-match are per-invocation and can't be judged
+    // from inside doctor. Bare resolution falls to the tier-6 'default'
+    // fallback when no sources.default is set AND tier 5.5 (sole non-default
+    // source with a local_path) doesn't fire; reads then federate across the
+    // federated source set — or, when NO source is federated, strand on the
+    // usually-empty 'default' source. Pre-fix this check reported "ok" while
+    // every bare search returned nothing (it never looked at bare scope).
+    try {
+      const brainDefault = await engine.getConfig('sources.default').catch(() => null);
+      let soleNonDefault = 0;
+      try {
+        const rows = await engine.executeRaw<{ id: string }>(
+          `SELECT id FROM sources WHERE local_path IS NOT NULL AND id != 'default' AND archived = false`,
+        );
+        soleNonDefault = rows.length;
+      } catch {
+        const rows = await engine.executeRaw<{ id: string }>(
+          `SELECT id FROM sources WHERE local_path IS NOT NULL AND id != 'default'`,
+        );
+        soleNonDefault = rows.length;
+      }
+      const bareFallsToDefault = !brainDefault && soleNonDefault !== 1;
+      if (bareFallsToDefault) {
+        const { resolveFederatedReadScope } = await import('../core/source-resolver.ts');
+        const federated = await resolveFederatedReadScope(engine);
+        const scopeIds = federated ?? ['default'];
+        const inScope = Number((await engine.executeRaw<{ n: number }>(
+          `SELECT COUNT(*)::int AS n FROM pages WHERE source_id = ANY($1::text[])`,
+          [scopeIds],
+        ))[0]?.n ?? 0);
+        const total = Number((await engine.executeRaw<{ n: number }>(
+          `SELECT COUNT(*)::int AS n FROM pages`,
+        ))[0]?.n ?? 0);
+        if (total > 0 && inScope === 0) {
+          return {
+            name: 'source_routing_health',
+            status: 'warn',
+            message:
+              `Bare reads are STRANDED: with no --source/GBRAIN_SOURCE/.gbrain-source, ` +
+              `bare search/query resolves to ${federated ? `the federated set (${scopeIds.join(', ')})` : `source 'default'`} ` +
+              `and reaches 0 of ${total} page(s). ` +
+              (federated
+                ? `Your populated sources are not in the federated set. `
+                : `No non-default source is federated and sources.default is unset. `) +
+              `Fix: \`gbrain sources federate <id>\`, \`gbrain sources default <id>\`, or pass --source per call.`,
+          };
+        }
+        if (federated) {
+          return {
+            name: 'source_routing_health',
+            status: 'ok',
+            message:
+              `Multi-source brain (${sources.length} non-default source(s)); all populated. ` +
+              `Bare reads federate across: ${scopeIds.join(', ')} (${inScope} of ${total} page(s) reachable).`,
+          };
+        }
+      }
+    } catch {
+      // Bare-scope probe is best-effort; fall through to the populated-ok result.
+    }
+
     return {
       name: 'source_routing_health',
       status: 'ok',

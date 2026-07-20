@@ -26,6 +26,7 @@ import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
+import type { SourceTier } from './core/source-resolver.ts';
 import { shouldForceExitAfterMain, finishCliTeardown, flushThenExit, currentExitCode, setCliExitVerdict } from './core/cli-force-exit.ts';
 import { serializeMarkdown } from './core/markdown.ts';
 import { parseGlobalFlags, setCliOptions, getCliOptions } from './core/cli-options.ts';
@@ -466,6 +467,7 @@ async function main() {
     const result = JSON.parse(JSON.stringify(rawResult, bigintToStringReplacer));
     const output = formatResult(op.name, result);
     if (output) process.stdout.write(output);
+    await maybePrintBareScopeNudge(engine, op, params, ctx, result);
   } catch (e: unknown) {
     // v0.42.20.0 (codex D4): on error, set exitCode + return so the `finally`
     // STILL runs (drains every background-work sink + disconnects). A bare
@@ -808,12 +810,25 @@ async function makeContext(engine: BrainEngine, params: Record<string, unknown>)
   // 'default'. Wrapped in try/catch so a doctor / single-source brain that
   // never set up sources still returns 'default' silently.
   let sourceId: string | undefined;
+  let sourceTier: SourceTier | undefined;
+  let federatedReadSourceIds: string[] | undefined;
   try {
-    const { resolveSourceId } = await import('./core/source-resolver.ts');
+    const { resolveSourceWithTier, resolveFederatedReadScope } = await import('./core/source-resolver.ts');
     // params.source is set when a CLI flag was parsed for the op (rare; most
     // CLI ops don't take --source). Falls through to env/dotfile/path-match.
     const explicit = (params.source as string | undefined) ?? null;
-    sourceId = await resolveSourceId(engine, explicit);
+    // Same 6-tier chain as resolveSourceId, but the winning tier is kept:
+    // read scopes federate ONLY on the tier-6 'seed_default' fallback (the
+    // source was nobody's choice), never on an explicitly requested source.
+    const resolved = await resolveSourceWithTier(engine, explicit);
+    sourceId = resolved.source_id;
+    sourceTier = resolved.tier;
+    if (resolved.tier === 'seed_default') {
+      // Federated default search: bare reads on a multi-source brain span
+      // the federated source set (sourceScopeOpts consumes this; writes
+      // never read it). Null when no non-default federated source exists.
+      federatedReadSourceIds = (await resolveFederatedReadScope(engine)) ?? undefined;
+    }
   } catch {
     // Source resolution failed (e.g. sources table doesn't exist on a fresh
     // pre-init brain). Leave sourceId unset; engine read methods fall through
@@ -834,7 +849,56 @@ async function makeContext(engine: BrainEngine, params: Record<string, unknown>)
     // table). Matches dispatch.ts's auto-fill so the contract holds across
     // every transport.
     sourceId: sourceId ?? 'default',
+    ...(sourceTier ? { sourceTier } : {}),
+    ...(federatedReadSourceIds ? { federatedReadSourceIds } : {}),
   };
+}
+
+/**
+ * Best-effort stderr nudges for the bare tier-6 scope on multi-source brains
+ * (stdout stays clean for data output). Two cases:
+ *   - READ strand: a bare `search`/`query` returned 0 results and the brain
+ *     has non-default sources but NO federated ones (so the federated
+ *     fallback couldn't widen the scope) — tell the user why it was empty
+ *     instead of printing a bare "No results.".
+ *   - WRITE misroute: a bare write op landed in 'default' on a multi-source
+ *     brain (#1434 class at N>1) — warn so junk pages don't silently pile
+ *     into the seed source.
+ */
+async function maybePrintBareScopeNudge(
+  engine: BrainEngine,
+  op: Operation,
+  params: Record<string, unknown>,
+  ctx: OperationContext,
+  result: unknown,
+): Promise<void> {
+  try {
+    if (ctx.sourceTier !== 'seed_default') return;
+    const { formatBareScopeStrandNudge, formatBareWriteDefaultNudge } =
+      await import('./core/source-resolver.ts');
+    const countNonDefault = async (): Promise<number> => {
+      const rows = await engine.executeRaw<{ n: number }>(
+        `SELECT COUNT(*)::int AS n FROM sources WHERE id <> 'default' AND archived = false`,
+      );
+      return rows[0]?.n ?? 0;
+    };
+    if (op.scope === 'write') {
+      if ((ctx.federatedReadSourceIds?.length ?? 0) > 0 || (await countNonDefault()) > 0) {
+        const line = formatBareWriteDefaultNudge(op.name);
+        if (line) console.error(line);
+      }
+      return;
+    }
+    if (op.name !== 'search' && op.name !== 'query') return;
+    if ((ctx.federatedReadSourceIds?.length ?? 0) > 0) return; // reads federated — not stranded
+    if (params.source || params.source_id || params.all_sources) return; // explicit scope
+    if (!Array.isArray(result) || result.length > 0) return;
+    if ((await countNonDefault()) === 0) return; // genuinely single-source
+    const line = formatBareScopeStrandNudge();
+    if (line) console.error(line);
+  } catch {
+    // Nudges must never break the command.
+  }
 }
 
 // Exported for tests (same import-safety contract as cliAliases/printOpHelp).

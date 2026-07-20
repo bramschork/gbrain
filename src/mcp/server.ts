@@ -46,6 +46,16 @@ export async function startMcpServer(engine: BrainEngine) {
       // v0.31: source defaults to 'default' for stdio (no per-token scope).
       // Operators who want a different source on stdio MCP should set
       // GBRAIN_SOURCE in the env or use --source via `gbrain call`.
+      //
+      // NOTE (federated default search): stdio dispatches remote=true, so
+      // bare reads here do NOT get the trusted-local federated fallback that
+      // the CLI / `gbrain call` get, and a grantless `source_id: '__all__'`
+      // resolves to this configured scope — not the whole brain. Whether
+      // stdio (a local pipe on the user's own machine; the takes-privacy
+      // allow-list above is a separate gate) should be treated as trusted
+      // for READ scope is a deliberate maintainer decision left open; until
+      // then multi-source stdio setups should set GBRAIN_SOURCE or name
+      // sources explicitly per call.
       sourceId: process.env.GBRAIN_SOURCE || 'default',
       // v0.31 (eD3): _meta.brain_hot_memory injection so Claude Desktop /
       // Code see the brain's relevant hot memory automatically alongside
@@ -130,7 +140,12 @@ export async function handleToolCall(
   engine: BrainEngine,
   tool: string,
   params: Record<string, unknown>,
-  opts?: { sourceId?: string },
+  opts?: {
+    sourceId?: string;
+    /** Trusted-local resolver tier + federated fallback expansion — see DispatchOpts. */
+    sourceTier?: import('../core/operations.ts').OperationContext['sourceTier'];
+    federatedReadSourceIds?: string[];
+  },
 ): Promise<unknown> {
   const op = operations.find(o => o.name === tool);
   if (!op) throw new Error(`Unknown tool: ${tool}`);
@@ -142,6 +157,8 @@ export async function handleToolCall(
     remote: false,
     logger: { info: console.log, warn: console.warn, error: console.error },
     ...(opts?.sourceId ? { sourceId: opts.sourceId } : {}),
+    ...(opts?.sourceTier ? { sourceTier: opts.sourceTier } : {}),
+    ...(opts?.federatedReadSourceIds ? { federatedReadSourceIds: opts.federatedReadSourceIds } : {}),
   });
 
   return op.handler(ctx, params);
