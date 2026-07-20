@@ -5596,6 +5596,30 @@ export const MIGRATIONS: Migration[] = [
       console.log(`  v123: trigger functions recreated with language='${lang}' + backfilled existing rows`);
     },
   },
+  {
+    version: 124,
+    name: 'purge_ambiguous_default_query_cache_rows',
+    // Query-cache scope-key fix: unscoped (whole-brain) lookups used to
+    // collapse onto the same cache key as reads scoped to the real 'default'
+    // source, so rows keyed 'default' are an ambiguous mixture of both
+    // scopes. New code keys unscoped reads on the reserved '__unscoped__'
+    // sentinel (see cacheScopeKey in src/core/search/query-cache.ts), which
+    // stops NEW poisoning — but a pre-fix whole-brain row keyed 'default'
+    // would keep serving cross-scope results to genuinely-default-scoped
+    // readers until its TTL. Purge the ambiguous rows once on upgrade; the
+    // cache repopulates on the next queries. Handler (not static SQL) so a
+    // brain without the query_cache table (pre-v51 edge states) upgrades
+    // cleanly — cache maintenance must never block a schema upgrade.
+    idempotent: true,
+    sql: '',
+    handler: async (engine) => {
+      try {
+        await engine.executeRaw(`DELETE FROM query_cache WHERE source_id = 'default'`);
+      } catch {
+        // query_cache missing (pre-v51 edge state) — nothing to purge.
+      }
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0

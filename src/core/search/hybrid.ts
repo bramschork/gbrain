@@ -43,7 +43,13 @@ import {
 import {
   SemanticQueryCache,
   loadCacheConfig,
+  cacheScopeKey,
 } from './query-cache.ts';
+
+// Re-exported for existing importers (test/cache-scope-key.test.ts and any
+// downstream consumers). The definition moved into query-cache.ts so the
+// cache module itself is the single authority for scope-key defaulting.
+export { cacheScopeKey, UNSCOPED_CACHE_SCOPE_KEY } from './query-cache.ts';
 
 export const RRF_K = 60;
 const COMPILED_TRUTH_BOOST = 2.0;
@@ -1835,27 +1841,6 @@ export async function hybridSearchCached(
 function rrfKey(r: SearchResult): string {
   const source = r.source_id ?? 'default';
   return `${source}:${r.slug}:${r.chunk_id ?? r.chunk_text.slice(0, 50)}`;
-}
-
-/**
- * Canonical query-cache scope key.
- *
- * The semantic cache stores results keyed by `(scope, query, knobs_hash)`.
- * A federated search (`sourceIds`) reads a different graph than a
- * single-source one, so the two must never share a cache row. Pre-fix the
- * cache only saw scalar `sourceId`; a federated query fell through to
- * `'default'` and could cross-serve an unrelated scope.
- *
- *   - federated (sourceIds set) → `__set__:` + sorted, comma-joined ids
- *     (order-independent; two different source-sets get distinct keys)
- *   - scalar sourceId           → the id itself (single-source unchanged)
- *   - unscoped                  → `'default'` (single-source brains unchanged)
- */
-export function cacheScopeKey(opts?: { sourceId?: string; sourceIds?: string[] }): string {
-  if (opts?.sourceIds && opts.sourceIds.length > 0) {
-    return '__set__:' + [...opts.sourceIds].sort().join(',');
-  }
-  return opts?.sourceId ?? 'default';
 }
 
 /**

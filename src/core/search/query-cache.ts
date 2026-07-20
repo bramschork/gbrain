@@ -39,6 +39,46 @@ export const DEFAULT_SIMILARITY_THRESHOLD = 0.92;
 /** Default TTL for cache entries, in seconds. */
 export const DEFAULT_TTL_SECONDS = 3600;
 
+/**
+ * Reserved scope key for an UNSCOPED read ({} — no sourceId, no sourceIds).
+ * Cannot collide with a real source id: SOURCE_ID_RE
+ * (`/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/`, src/core/source-id.ts) rejects
+ * underscores, so no registered source can ever be named `__unscoped__`.
+ */
+export const UNSCOPED_CACHE_SCOPE_KEY = '__unscoped__';
+
+/**
+ * Canonical query-cache scope key — the SINGLE authority for mapping a read
+ * scope onto a cache-row `source_id`. `SemanticQueryCache.lookup`/`store`
+ * route their defaults through this function; do not add local `?? 'default'`
+ * collapses at call sites (that drift is the bug class this fixes).
+ *
+ * The semantic cache stores results keyed by `(scope, query, knobs_hash)`.
+ * A federated search (`sourceIds`) reads a different graph than a
+ * single-source one, so the two must never share a cache row.
+ *
+ *   - federated (sourceIds set) → `__set__:` + sorted, comma-joined ids
+ *     (order-independent; two different source-sets get distinct keys)
+ *   - scalar sourceId           → the id itself (single-source unchanged)
+ *   - unscoped ({})             → `'__unscoped__'` (reserved sentinel)
+ *
+ * Why the unscoped case is a sentinel and NOT `'default'`: an unscoped read
+ * spans the WHOLE brain (it is how a trusted-local `__all__` query arrives —
+ * `resolveRequestedScope` maps it to `{}`), while `'default'` is a real,
+ * usually-tiny source. The pre-fix collapse keyed both to `'default'`, so on
+ * a multi-source brain a whole-brain result set was served to default-scoped
+ * readers and vice versa — cross-scope cache poisoning in both directions.
+ * On single-source brains the change is invisible except for a one-time miss
+ * on pre-existing rows (see migration v124, which purges the ambiguous
+ * `'default'`-keyed rows written before this fix).
+ */
+export function cacheScopeKey(opts?: { sourceId?: string; sourceIds?: string[] }): string {
+  if (opts?.sourceIds && opts.sourceIds.length > 0) {
+    return '__set__:' + [...opts.sourceIds].sort().join(',');
+  }
+  return opts?.sourceId ?? UNSCOPED_CACHE_SCOPE_KEY;
+}
+
 export interface CacheLookupResult {
   hit: boolean;
   results?: SearchResult[];
@@ -131,7 +171,11 @@ export class SemanticQueryCache {
     if (!this.enabled || !queryEmbedding || queryEmbedding.length === 0) {
       return { hit: false };
     }
-    const sourceId = opts.sourceId ?? 'default';
+    // Scope-key defaulting is owned by cacheScopeKey (idempotent when the
+    // caller already passed a computed key). A local `?? 'default'` here
+    // collapsed unscoped reads onto the real 'default' source — the
+    // cross-scope poisoning bug this routes around.
+    const sourceId = cacheScopeKey({ sourceId: opts.sourceId });
     const knobsHash = opts.knobsHash ?? '';
     const distanceThreshold = 1 - this.similarityThreshold;
     const vec = embeddingToPgVector(queryEmbedding);
@@ -208,7 +252,8 @@ export class SemanticQueryCache {
     opts: { sourceId?: string; ttlSeconds?: number; knobsHash?: string } = {},
   ): Promise<void> {
     if (!this.enabled || !queryEmbedding || queryEmbedding.length === 0) return;
-    const sourceId = opts.sourceId ?? 'default';
+    // Same single-authority routing as lookup() — see cacheScopeKey.
+    const sourceId = cacheScopeKey({ sourceId: opts.sourceId });
     const knobsHash = opts.knobsHash ?? '';
     const ttl = clampTtl(opts.ttlSeconds ?? this.ttlSeconds);
     const id = cacheRowId(queryText, sourceId, knobsHash);

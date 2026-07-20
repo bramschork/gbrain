@@ -207,6 +207,62 @@ describe('SemanticQueryCache \u2014 source isolation', () => {
   });
 });
 
+describe('SemanticQueryCache \u2014 unscoped vs default scope isolation', () => {
+  // The pre-fix collapse keyed unscoped ({}) rows on 'default'. A trusted-
+  // local __all__ (whole-brain) query arrives unscoped, so its results were
+  // served to genuinely-'default'-scoped reads and vice versa. lookup/store
+  // now route their default through cacheScopeKey \u2192 '__unscoped__'.
+  test('an unscoped (whole-brain) row is NOT served to a default-scoped read', async () => {
+    const cache = new SemanticQueryCache(engine);
+    const emb = makeEmbedding(21);
+    await cache.store('q', emb, [makeResult('cross-source-hit')], META); // no sourceId \u2192 unscoped
+    const hitDefault = await cache.lookup(emb, { sourceId: 'default' });
+    expect(hitDefault.hit).toBe(false);
+    const hitUnscoped = await cache.lookup(emb); // unscoped read still hits its own row
+    expect(hitUnscoped.hit).toBe(true);
+  });
+
+  test("a default-scoped row is NOT served to an unscoped (whole-brain) read", async () => {
+    const cache = new SemanticQueryCache(engine);
+    const emb = makeEmbedding(22);
+    await cache.store('q', emb, [makeResult('default-only-hit')], META, { sourceId: 'default' });
+    const hitUnscoped = await cache.lookup(emb);
+    expect(hitUnscoped.hit).toBe(false);
+    const hitDefault = await cache.lookup(emb, { sourceId: 'default' });
+    expect(hitDefault.hit).toBe(true);
+  });
+
+  test('unscoped rows land under the reserved sentinel key', async () => {
+    const cache = new SemanticQueryCache(engine);
+    await cache.store('q', makeEmbedding(23), [makeResult('a')], META);
+    const rows = await engine.executeRaw<{ source_id: string }>(
+      `SELECT source_id FROM query_cache`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].source_id).toBe('__unscoped__');
+  });
+});
+
+describe('migration v124 \u2014 purge ambiguous default-keyed cache rows', () => {
+  test('deletes only source_id=default rows; scalar/set/sentinel rows survive', async () => {
+    const cache = new SemanticQueryCache(engine);
+    await cache.store('q1', makeEmbedding(31), [makeResult('a')], META, { sourceId: 'default' });
+    await cache.store('q2', makeEmbedding(32), [makeResult('b')], META, { sourceId: 'src-a' });
+    await cache.store('q3', makeEmbedding(33), [makeResult('c')], META, { sourceId: '__set__:src-a,src-b' });
+    await cache.store('q4', makeEmbedding(34), [makeResult('d')], META); // '__unscoped__'
+
+    const { MIGRATIONS } = await import('../src/core/migrate.ts');
+    const v124 = MIGRATIONS.find(m => m.version === 124);
+    expect(v124).toBeDefined();
+    await v124!.handler!(engine);
+
+    const rows = await engine.executeRaw<{ source_id: string }>(
+      `SELECT source_id FROM query_cache ORDER BY source_id`,
+    );
+    expect(rows.map(r => r.source_id)).toEqual(['__set__:src-a,src-b', '__unscoped__', 'src-a']);
+  });
+});
+
 describe('SemanticQueryCache \u2014 management', () => {
   test('clear() wipes all rows', async () => {
     const cache = new SemanticQueryCache(engine);
